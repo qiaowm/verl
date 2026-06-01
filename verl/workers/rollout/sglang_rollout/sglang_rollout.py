@@ -18,9 +18,11 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import os
+import pickle
 from dataclasses import asdict
 from typing import Generator
 
+import pybase64
 import ray
 import sglang.srt.entrypoints.engine
 import torch
@@ -351,22 +353,26 @@ class ServerAdapter(BaseRollout):
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
 
-    def wrap_lora_params(self, peft_config: LoraConfig, weights: Generator[tuple[str, torch.Tensor]]):
-        # peft config
-        peft_config_json = asdict(peft_config)
-        peft_config_json["task_type"] = peft_config_json["task_type"].value
-        peft_config_json["peft_type"] = peft_config_json["peft_type"].value
-        peft_config_json["target_modules"] = list(peft_config_json["target_modules"])
+    def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
+        # peft config: actor side normalizes PEFT objects to an adapter_config dict.
+        if not isinstance(peft_config, dict):
+            raise TypeError(f"peft_config must be a plain dict, got {type(peft_config)!r}")
+        peft_config_json = dict(peft_config)
+        for key, value in list(peft_config_json.items()):
+            if hasattr(value, "value"):
+                peft_config_json[key] = value.value
+            elif isinstance(value, set):
+                peft_config_json[key] = list(value)
+        if peft_config_json.get("target_modules") is not None:
+            peft_config_json["target_modules"] = list(peft_config_json["target_modules"])
 
         # lora weights
         processed_weights: dict[str, torch.Tensor] = {
-            name: _preprocess_tensor_for_update_weights(tensor.detach()) for name, tensor in weights
+            name: _preprocess_tensor_for_update_weights(tensor.detach()).cpu() for name, tensor in weights
         }
 
-        infer_tp_size = self.device_mesh["infer_tp"].mesh.size()[0]
-        serialized_named_tensors = []
-        for i in range(infer_tp_size):
-            serialized_tensors = MultiprocessingSerializer.serialize(processed_weights, output_str=True)
-            serialized_named_tensors.append(serialized_tensors)
+        serialized_tensors = pybase64.b64encode(pickle.dumps(processed_weights, protocol=pickle.HIGHEST_PROTOCOL)).decode(
+            "utf-8"
+        )
 
-        return peft_config_json, serialized_named_tensors
+        return peft_config_json, serialized_tensors

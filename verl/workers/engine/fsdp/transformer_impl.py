@@ -82,6 +82,24 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
+def _serialize_peft_config_for_rollout(peft_config):
+    if peft_config is None:
+        return None
+    if isinstance(peft_config, dict):
+        config_dict = dict(peft_config)
+    elif hasattr(peft_config, "to_dict"):
+        config_dict = peft_config.to_dict()
+    else:
+        config_dict = dict(vars(peft_config))
+
+    for key, value in list(config_dict.items()):
+        if hasattr(value, "value"):
+            config_dict[key] = value.value
+        elif isinstance(value, set):
+            config_dict[key] = list(value)
+    return config_dict
+
+
 class FSDPEngine(BaseEngine):
     """
     Concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP).
@@ -854,7 +872,7 @@ class FSDPEngine(BaseEngine):
                 target_device=torch.device("cpu"),
             )
 
-        peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+        peft_config_dict = _serialize_peft_config_for_rollout(peft_config)
         return per_tensor_param, peft_config_dict
 
     def disable_adapter(self) -> ContextManager:
