@@ -695,7 +695,11 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                             return await _read_async_response(response)
                     else:
                         async with session.post(url, json=payload or {}, timeout=timeout) as response:
-                            response.raise_for_status()
+                            if response.status >= 400:
+                                error_body = await response.text()
+                                raise RuntimeError(
+                                    f"Async request to {endpoint} failed with HTTP {response.status}: {error_body}"
+                                )
                             return await _read_async_response(response)
 
             except asyncio.TimeoutError:

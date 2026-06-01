@@ -467,13 +467,7 @@ class SGLangHttpServer:
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
-        # When using LoRA as adapter (merge=False), only release kv_cache —
-        # keep base weights in GPU so we only need to sync adapter deltas.
-        # Mirrors the vLLM sleep() pattern in vllm_async_server.py.
-        if self.lora_as_adapter:
-            tags = ["kv_cache"]
-        else:
-            tags = ["kv_cache", "weights"]
+        tags = ["kv_cache", "weights"]
 
         if self.rollout_mode == RolloutMode.HYBRID:
             obj = ReleaseMemoryOccupationReqInput(tags=tags)

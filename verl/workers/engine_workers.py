@@ -702,20 +702,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         set_expandable_segments(False)
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
-        # 1. resume rollout memory (weights were released during sleep)
-        if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["weights"])
-        log_gpu_memory_usage("After resume weights", logger=logger)
-
-        # 2. determine if we need a base weight sync (adapter path only)
+        # Determine whether this is LoRA adapter sync before waking rollout weights.
+        # In SGLang LoRA adapter mode, rollout.sleep() releases only kv_cache, not
+        # weights. Resuming non-offloaded weights raises KeyError in SGLang.
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
             layered_summon=self.layered_summon, base_sync_done=True
         )
 
         do_lora_base_sync = False
-        if not self.peft_merge and peft_config is not None:
-            self.rollout.sleep_level = 1
+        lora_adapter_sync = not self.peft_merge and peft_config is not None
+        if lora_adapter_sync:
             do_lora_base_sync = not self.base_sync_done
+
+        # Resume rollout weights only when sleep() actually released weights.
+        if self.config.rollout.free_cache_engine:
+            await self.rollout.resume(tags=["weights"])
+        log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
         if do_lora_base_sync:
