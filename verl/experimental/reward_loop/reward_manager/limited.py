@@ -449,13 +449,22 @@ class RateLimitedRewardManager(RewardManagerBase):
                 reward = score
 
             except asyncio.TimeoutError:
+                error_message = f"Reward computation timed out after {self.timeout}s."
                 logger.warning(
-                    f"Reward computation timed out after {self.timeout}s for data_source={data_source}. "
-                    f"Response preview: {response_str[:100]}..."
+                    f"{error_message} data_source={data_source}. Response preview: {response_str[:100]}..."
                 )
                 reward = 0.0
-                reward_extra_info["timeout"] = True
-                reward_extra_info["acc"] = 0.0
+                reward_extra_info.update(
+                    {
+                        "score": 0.0,
+                        "drop_trajectory": True,
+                        "error": "reward_timeout",
+                        "error_type": "TimeoutError",
+                        "error_message": error_message,
+                        "timeout": True,
+                        "acc": 0.0,
+                    }
+                )
 
             except Exception as e:
                 logger.error(
@@ -463,8 +472,16 @@ class RateLimitedRewardManager(RewardManagerBase):
                     f"Response preview: {response_str[:100]}..."
                 )
                 reward = 0.0
-                reward_extra_info["error"] = str(e)
-                reward_extra_info["acc"] = 0.0
+                reward_extra_info.update(
+                    {
+                        "score": 0.0,
+                        "drop_trajectory": True,
+                        "error": "reward_manager_runtime_error",
+                        "error_type": type(e).__name__,
+                        "error_message": str(e),
+                        "acc": 0.0,
+                    }
+                )
 
         return {"reward_score": reward, "reward_extra_info": reward_extra_info}
 

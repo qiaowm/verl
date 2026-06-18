@@ -151,12 +151,14 @@ def compute_advantage_for_multi_trajectories(
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)
     final_sessions: dict[str, tuple[int, int]] = {}
+    session_to_prompt: dict[str, str] = {}
     row_session_keys = []
     for i, key in enumerate(batch_keys):
         fields = key.rsplit("_", 2)
         assert len(fields) == 3, f"Unexpected key format: {key}"
         uid, session_id, index = fields[0], fields[1], int(fields[2])
         session_key = f"{uid}_{session_id}"
+        session_to_prompt[session_key] = uid
         row_session_keys.append(session_key)
         if session_key not in final_sessions or final_sessions[session_key][0] < index:
             final_sessions[session_key] = (index, i)
@@ -181,14 +183,115 @@ def compute_advantage_for_multi_trajectories(
     )
     first_nnz_indices = final_data.batch["response_mask"].argmax(dim=1)
     final_scores = final_data.batch["advantages"][torch.arange(len(final_data)), first_nnz_indices]
+    prompt_counts: dict[str, int] = defaultdict(int)
+    final_session_keys = list(final_sessions.keys())
+    for session_key in final_session_keys:
+        prompt_counts[session_to_prompt[session_key]] += 1
+    for local_index, session_key in enumerate(final_session_keys):
+        if prompt_counts[session_to_prompt[session_key]] < 2:
+            final_scores[local_index] = 0.0
 
-    # scatter final scores to all rows in batch data
-    scores = final_scores[row_to_local_index]
-    scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+    step_reweight_config = config.get("step_reweight", {}) if config is not None else {}
+    if not bool(step_reweight_config.get("enable", False)):
+        scores = final_scores[row_to_local_index]
+        scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+        data.batch["advantages"] = scores
+        data.batch["returns"] = scores
+        return data
+
+    scores, debug = _compute_step_reweighted_scores(
+        data=data,
+        final_scores=final_scores,
+        row_session_keys=row_session_keys,
+        row_to_local_index=row_to_local_index,
+        min_step_weight=float(step_reweight_config.get("min_step_weight", 0.5)),
+        max_step_weight=float(step_reweight_config.get("max_step_weight", 2.0)),
+    )
 
     data.batch["advantages"] = scores
     data.batch["returns"] = scores
+    data.batch.update(debug)
     return data
+
+
+def _compute_step_reweighted_scores(
+    *,
+    data: DataProto,
+    final_scores: torch.Tensor,
+    row_session_keys: list[str],
+    row_to_local_index: list[int],
+    min_step_weight: float,
+    max_step_weight: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    response_mask = data.batch["response_mask"]
+    device = response_mask.device
+    dtype = final_scores.dtype
+    row_advantages = final_scores[row_to_local_index].to(device=device, dtype=dtype)
+
+    if "step_calibrated_score" in data.batch:
+        calibrated = data.batch["step_calibrated_score"].to(device=device, dtype=dtype).view(-1)
+    else:
+        calibrated = torch.full((len(row_session_keys),), 0.5, device=device, dtype=dtype)
+    if "step_reweight_valid" in data.batch:
+        valid = data.batch["step_reweight_valid"].to(device=device).view(-1).bool()
+    else:
+        valid = torch.ones((len(row_session_keys),), device=device, dtype=torch.bool)
+    has_tokens = response_mask.sum(dim=-1).to(device=device) > 0
+    valid = valid & has_tokens
+
+    session_to_rows: dict[str, list[int]] = defaultdict(list)
+    for row_index, session_key in enumerate(row_session_keys):
+        session_to_rows[session_key].append(row_index)
+    trainable_counts = [sum(1 for row in rows if bool(valid[row])) for rows in session_to_rows.values()]
+    mean_trainable_count = float(np.mean([count for count in trainable_counts if count > 0])) if trainable_counts else 1.0
+
+    base_weight = torch.ones((len(row_session_keys),), device=device, dtype=dtype)
+    prelimit_weight = torch.ones_like(base_weight)
+    step_weight = torch.ones_like(base_weight)
+    shrink_beta = torch.ones_like(base_weight)
+    trajectory_loss_scale = torch.ones_like(base_weight)
+
+    min_base_weight = 0.05
+    for session_key, rows in session_to_rows.items():
+        trainable_rows = [row for row in rows if bool(valid[row])]
+        if not trainable_rows:
+            continue
+        row_tensor = torch.tensor(trainable_rows, device=device, dtype=torch.long)
+        trajectory_advantage = row_advantages[trainable_rows[0]]
+        c = calibrated[row_tensor].clamp(0.0, 1.0)
+        base = c if float(trajectory_advantage.item()) >= 0.0 else 1.0 - c
+        base = torch.clamp(base, min=min_base_weight)
+        prelimit = base * (len(trainable_rows) / base.sum().clamp_min(1e-8))
+
+        beta = torch.tensor(1.0, device=device, dtype=dtype)
+        upper_delta = torch.clamp(prelimit - 1.0, min=0.0).max()
+        lower_delta = torch.clamp(1.0 - prelimit, min=0.0).max()
+        if float(upper_delta.item()) > 0.0:
+            beta = torch.minimum(beta, torch.tensor((max_step_weight - 1.0), device=device, dtype=dtype) / upper_delta)
+        if float(lower_delta.item()) > 0.0:
+            beta = torch.minimum(beta, torch.tensor((1.0 - min_step_weight), device=device, dtype=dtype) / lower_delta)
+        beta = torch.clamp(beta, min=0.0, max=1.0)
+        final = 1.0 + beta * (prelimit - 1.0)
+        loss_scale = mean_trainable_count / len(trainable_rows)
+
+        base_weight[row_tensor] = base
+        prelimit_weight[row_tensor] = prelimit
+        step_weight[row_tensor] = final
+        shrink_beta[row_tensor] = beta
+        trajectory_loss_scale[row_tensor] = loss_scale
+
+    effective = row_advantages * step_weight * trajectory_loss_scale
+    scores = effective.unsqueeze(-1) * response_mask
+    debug = {
+        "global_advantage": row_advantages,
+        "step_base_weight": base_weight,
+        "step_prelimit_weight": prelimit_weight,
+        "step_weight": step_weight,
+        "step_shrink_beta": shrink_beta,
+        "trajectory_loss_scale": trajectory_loss_scale,
+        "effective_advantage": effective,
+    }
+    return scores, debug
 
 
 class ReplayBuffer:
@@ -1404,7 +1507,21 @@ class PPOTrainer:
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
-        fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
+        fields = [
+            "uid",
+            "response_mask",
+            "rm_scores",
+            "rollout_log_probs",
+            "old_log_probs",
+            "ref_log_prob",
+            "values",
+            "step_calibrated_score",
+            "step_reweight_valid",
+            "step_is_invalid_culprit",
+            "step_rm_score",
+            "step_id",
+            "model_call_index",
+        ]
         if self.config.algorithm.adv_estimator == core_algos.AdvantageEstimator.REMAX:
             fields.append("reward_baselines")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
@@ -1449,6 +1566,16 @@ class PPOTrainer:
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
+        step_reweight_fields = [
+            "global_advantage",
+            "step_base_weight",
+            "step_prelimit_weight",
+            "step_weight",
+            "step_shrink_beta",
+            "trajectory_loss_scale",
+            "effective_advantage",
+        ]
+        fields.extend([field for field in step_reweight_fields if field in data.batch])
         if self.config.algorithm.use_kl_in_reward:
             fields.append("token_level_rewards")
         if rollout_correction:
@@ -1458,10 +1585,27 @@ class PPOTrainer:
 
         output = {}
         for field in fields:
-            output[field] = response_to_nested(data.batch[field], response_mask)
+            if field in {"advantages", "returns", "token_level_rewards", "response_mask", "rollout_is_weights"}:
+                output[field] = response_to_nested(data.batch[field], response_mask)
+            else:
+                output[field] = data.batch[field]
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+
+        if "step_weight" in data.batch:
+            nonzero_adv = data.batch["effective_advantage"][data.batch["response_mask"].sum(dim=-1) > 0]
+            metrics.update(
+                {
+                    "step_reweight/weight_mean": data.batch["step_weight"].mean().detach().item(),
+                    "step_reweight/weight_min": data.batch["step_weight"].min().detach().item(),
+                    "step_reweight/weight_max": data.batch["step_weight"].max().detach().item(),
+                    "step_reweight/shrink_beta_mean": data.batch["step_shrink_beta"].mean().detach().item(),
+                    "step_reweight/effective_advantage_abs_mean": nonzero_adv.abs().mean().detach().item()
+                    if nonzero_adv.numel() > 0
+                    else 0.0,
+                }
+            )
 
         return batch
 
@@ -1638,6 +1782,12 @@ class PPOTrainer:
                 self._start_profiling()
                 with marked_timer("step", timing_raw):
                     batch = self.step(batch_dict, metrics, timing_raw)
+                    if len(batch.keys) == 0:
+                        self._stop_profiling()
+                        self.logger.log(data=metrics, step=self.global_steps)
+                        progress_bar.update(1)
+                        self.global_steps += 1
+                        continue
 
                     # 2. save checkpoint
                     if self.config.trainer.save_freq > 0 and (
@@ -1708,6 +1858,15 @@ class PPOTrainer:
         # 2. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             batch = self.replay_buffer.sample(partition_id="train", global_steps=self.global_steps)
+        if len(batch.keys) == 0:
+            count = int(getattr(self, "_consecutive_empty_reward_batches", 0)) + 1
+            self._consecutive_empty_reward_batches = count
+            metrics["training/skipped_empty_reward_batch"] = 1.0
+            metrics["training/consecutive_empty_reward_batches"] = float(count)
+            if count > 5:
+                raise RuntimeError("More than 5 consecutive training steps produced no rewardable trajectories.")
+            return batch
+        self._consecutive_empty_reward_batches = 0
         batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
         self.checkpoint_manager.sleep_replicas()
 
