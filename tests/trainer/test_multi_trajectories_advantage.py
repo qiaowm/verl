@@ -16,7 +16,12 @@ import pytest
 import torch
 
 from verl.protocol import DataProto
-from verl.trainer.main_ppo_sync import compute_advantage, compute_advantage_for_multi_trajectories
+from verl.trainer.main_ppo_sync import (
+    compute_advantage,
+    compute_advantage_for_multi_trajectories,
+    group_multi_trajectory_keys,
+    select_dynamic_sampling_rows,
+)
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 
 
@@ -84,3 +89,43 @@ def test_compute_advantage_for_multi_trajectories(batch_data: DataProto):
     )
     assert torch.equal(result.batch["advantages"], adv_expected)
     assert torch.equal(result.batch["returns"], adv_expected)
+
+
+def test_group_multi_trajectory_keys_finds_final_rows() -> None:
+    groups = group_multi_trajectory_keys(["p1_0_0", "p1_0_2", "p1_1_0", "p2_0_0"])
+
+    assert groups.prompt_order == ["p1", "p2"]
+    assert groups.final_sessions == {"p1_0": (2, 1), "p1_1": (0, 2), "p2_0": (0, 3)}
+    assert groups.prompt_to_rows["p1"] == [0, 1, 2]
+
+
+def test_select_dynamic_sampling_rows_keeps_all_rows_from_valid_sessions() -> None:
+    keys = ["p1_0_0", "p1_0_1", "p1_1_0", "p1_1_1", "p2_0_0", "p2_1_0"]
+    extra_fields = [
+        {"reward_extra_info": {"final_recall": 0.0, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 0.0, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 1.0, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 1.0, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 0.5, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 0.5, "final_recall_valid": True}},
+    ]
+
+    selection = select_dynamic_sampling_rows(keys, extra_fields)
+
+    assert selection.qualified_prompt_uids == ["p1"]
+    assert selection.kept_row_indices == [0, 1, 2, 3]
+    assert selection.rejected_constant == 1
+
+
+def test_select_dynamic_sampling_rows_ignores_invalid_sessions() -> None:
+    keys = ["p1_0_0", "p1_1_0"]
+    extra_fields = [
+        {"reward_extra_info": {"final_recall": 0.0, "final_recall_valid": True}},
+        {"reward_extra_info": {"final_recall": 1.0, "final_recall_valid": False}},
+    ]
+
+    selection = select_dynamic_sampling_rows(keys, extra_fields)
+
+    assert selection.qualified_prompt_uids == []
+    assert selection.kept_row_indices == []
+    assert selection.rejected_insufficient == 1

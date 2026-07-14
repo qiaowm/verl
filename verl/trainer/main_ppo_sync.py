@@ -33,7 +33,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pprint import pprint
-from typing import Any
+from typing import Any, NamedTuple
 
 import hydra
 import numpy as np
@@ -119,6 +119,99 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 # ======================================= USER SECTION BEGIN =======================================
 
 
+class MultiTrajectoryGroups(NamedTuple):
+    prompt_order: list[str]
+    prompt_to_rows: dict[str, list[int]]
+    session_to_rows: dict[str, list[int]]
+    session_to_prompt: dict[str, str]
+    final_sessions: dict[str, tuple[int, int]]
+    row_session_keys: list[str]
+
+
+class DynamicSamplingSelection(NamedTuple):
+    qualified_prompt_uids: list[str]
+    kept_row_indices: list[int]
+    rejected_insufficient: int
+    rejected_constant: int
+
+
+def group_multi_trajectory_keys(batch_keys: list[str]) -> MultiTrajectoryGroups:
+    """Group TransferQueue rows by prompt and rollout session using the existing key format."""
+    prompt_order: list[str] = []
+    prompt_to_rows: dict[str, list[int]] = defaultdict(list)
+    session_to_rows: dict[str, list[int]] = defaultdict(list)
+    session_to_prompt: dict[str, str] = {}
+    final_sessions: dict[str, tuple[int, int]] = {}
+    row_session_keys: list[str] = []
+
+    for row_index, key in enumerate(batch_keys):
+        fields = key.rsplit("_", 2)
+        assert len(fields) == 3, f"Unexpected key format: {key}"
+        uid, session_id, output_index = fields[0], fields[1], int(fields[2])
+        session_key = f"{uid}_{session_id}"
+        if uid not in prompt_to_rows:
+            prompt_order.append(uid)
+        prompt_to_rows[uid].append(row_index)
+        session_to_rows[session_key].append(row_index)
+        session_to_prompt[session_key] = uid
+        row_session_keys.append(session_key)
+        if session_key not in final_sessions or final_sessions[session_key][0] < output_index:
+            final_sessions[session_key] = (output_index, row_index)
+
+    return MultiTrajectoryGroups(
+        prompt_order=prompt_order,
+        prompt_to_rows=dict(prompt_to_rows),
+        session_to_rows=dict(session_to_rows),
+        session_to_prompt=session_to_prompt,
+        final_sessions=final_sessions,
+        row_session_keys=row_session_keys,
+    )
+
+
+def select_dynamic_sampling_rows(batch_keys: list[str], extra_fields: list[dict[str, Any]]) -> DynamicSamplingSelection:
+    """Select complete prompt groups whose valid session recalls have non-zero variance."""
+    if len(batch_keys) != len(extra_fields):
+        raise ValueError("batch_keys and extra_fields must have equal length")
+
+    groups = group_multi_trajectory_keys(batch_keys)
+    prompt_to_valid_sessions: dict[str, list[str]] = defaultdict(list)
+    prompt_to_recalls: dict[str, list[float]] = defaultdict(list)
+    for session_key, (_, final_row_index) in groups.final_sessions.items():
+        reward_info = (extra_fields[final_row_index] or {}).get("reward_extra_info", {}) or {}
+        if not bool(reward_info.get("final_recall_valid", False)):
+            continue
+        final_recall = float(reward_info.get("final_recall", 0.0))
+        if not np.isfinite(final_recall):
+            continue
+        uid = groups.session_to_prompt[session_key]
+        prompt_to_valid_sessions[uid].append(session_key)
+        prompt_to_recalls[uid].append(final_recall)
+
+    qualified_prompt_uids: list[str] = []
+    kept_row_indices: list[int] = []
+    rejected_insufficient = 0
+    rejected_constant = 0
+    for uid in groups.prompt_order:
+        recalls = prompt_to_recalls[uid]
+        if len(recalls) < 2:
+            rejected_insufficient += 1
+            continue
+        if float(np.std(recalls)) <= 0.0:
+            rejected_constant += 1
+            continue
+        qualified_prompt_uids.append(uid)
+        for session_key in prompt_to_valid_sessions[uid]:
+            kept_row_indices.extend(groups.session_to_rows[session_key])
+
+    kept_row_indices.sort()
+    return DynamicSamplingSelection(
+        qualified_prompt_uids=qualified_prompt_uids,
+        kept_row_indices=kept_row_indices,
+        rejected_insufficient=rejected_insufficient,
+        rejected_constant=rejected_constant,
+    )
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],
@@ -149,27 +242,15 @@ def compute_advantage_for_multi_trajectories(
             config=config,
         )
 
-    # final session of each agent loop: {uid}_{session_id} => (index, row_index)
-    final_sessions: dict[str, tuple[int, int]] = {}
-    session_to_prompt: dict[str, str] = {}
-    row_session_keys = []
-    for i, key in enumerate(batch_keys):
-        fields = key.rsplit("_", 2)
-        assert len(fields) == 3, f"Unexpected key format: {key}"
-        uid, session_id, index = fields[0], fields[1], int(fields[2])
-        session_key = f"{uid}_{session_id}"
-        session_to_prompt[session_key] = uid
-        row_session_keys.append(session_key)
-        if session_key not in final_sessions or final_sessions[session_key][0] < index:
-            final_sessions[session_key] = (index, i)
+    groups = group_multi_trajectory_keys(batch_keys)
 
     # final session indices in batch data
     final_indices = []
     session_key_to_local_index = {}
-    for session_key, (_, row_index) in final_sessions.items():
+    for session_key, (_, row_index) in groups.final_sessions.items():
         final_indices.append(row_index)
         session_key_to_local_index[session_key] = len(final_indices) - 1
-    row_to_local_index = [session_key_to_local_index[session_key] for session_key in row_session_keys]
+    row_to_local_index = [session_key_to_local_index[session_key] for session_key in groups.row_session_keys]
 
     # select final sessions from batch data for group relative advantage computation
     final_data = compute_advantage(
@@ -184,11 +265,11 @@ def compute_advantage_for_multi_trajectories(
     first_nnz_indices = final_data.batch["response_mask"].argmax(dim=1)
     final_scores = final_data.batch["advantages"][torch.arange(len(final_data)), first_nnz_indices]
     prompt_counts: dict[str, int] = defaultdict(int)
-    final_session_keys = list(final_sessions.keys())
+    final_session_keys = list(groups.final_sessions.keys())
     for session_key in final_session_keys:
-        prompt_counts[session_to_prompt[session_key]] += 1
+        prompt_counts[groups.session_to_prompt[session_key]] += 1
     for local_index, session_key in enumerate(final_session_keys):
-        if prompt_counts[session_to_prompt[session_key]] < 2:
+        if prompt_counts[groups.session_to_prompt[session_key]] < 2:
             final_scores[local_index] = 0.0
 
     step_reweight_config = config.get("step_reweight", {}) if config is not None else {}
@@ -202,7 +283,7 @@ def compute_advantage_for_multi_trajectories(
     scores, debug = _compute_step_reweighted_scores(
         data=data,
         final_scores=final_scores,
-        row_session_keys=row_session_keys,
+        row_session_keys=groups.row_session_keys,
         row_to_local_index=row_to_local_index,
         min_step_weight=float(step_reweight_config.get("min_step_weight", 0.5)),
         max_step_weight=float(step_reweight_config.get("max_step_weight", 2.0)),
@@ -243,7 +324,9 @@ def _compute_step_reweighted_scores(
     for row_index, session_key in enumerate(row_session_keys):
         session_to_rows[session_key].append(row_index)
     trainable_counts = [sum(1 for row in rows if bool(valid[row])) for rows in session_to_rows.values()]
-    mean_trainable_count = float(np.mean([count for count in trainable_counts if count > 0])) if trainable_counts else 1.0
+    mean_trainable_count = (
+        float(np.mean([count for count in trainable_counts if count > 0])) if trainable_counts else 1.0
+    )
 
     base_weight = torch.ones((len(row_session_keys),), device=device, dtype=dtype)
     prelimit_weight = torch.ones_like(base_weight)
@@ -361,7 +444,13 @@ class ReplayBuffer:
                 if key in partition:
                     del partition[key]
 
-    def sample(self, partition_id: str, global_steps: int = None, batch_size: int = None) -> KVBatchMeta:
+    def sample(
+        self,
+        partition_id: str,
+        global_steps: int = None,
+        batch_size: int = None,
+        prompt_uids: set[str] | None = None,
+    ) -> KVBatchMeta:
         """Sample a batch of data from the replay buffer.
 
         Args:
@@ -369,6 +458,7 @@ class ReplayBuffer:
             global_steps (int, optional): Global training steps. If not None, wait until all prompts of
                 this global steps have finished.
             batch_size (int, optional): Batch size. Defaults to None.
+            prompt_uids (set[str], optional): Restrict results to rows produced by these prompts.
 
         Returns:
             KVBatchMeta: A batch of data.
@@ -384,6 +474,10 @@ class ReplayBuffer:
                 should_wait = False
                 partition = self.partitions[partition_id]
                 for key, tag in partition.items():
+                    if prompt_uids is not None:
+                        row_uid = key if key in prompt_uids else key.rsplit("_", 2)[0]
+                        if row_uid not in prompt_uids:
+                            continue
                     if tag["global_steps"] == global_steps:
                         if tag["status"] == "running":
                             should_wait = True
@@ -785,7 +879,7 @@ class PPOTrainer:
             lora_rank = self.config.actor_rollout_ref.model.get("lora_rank", 0)
         self.ref_in_actor = lora_rank > 0 or self.config.actor_rollout_ref.model.get("lora_adapter_path") is not None
         if self.use_reference_policy:
-            self.ref_policy_wg = all_wg[str(Role.ActorRolloutRef)]
+            self.ref_policy_wg = self.actor_rollout_wg if self.ref_in_actor else all_wg[str(Role.ActorRolloutRef)]
 
         # 7. initialize reward loop manager
         resource_pool = (
@@ -1416,7 +1510,7 @@ class PPOTrainer:
             )
             data["old_log_probs"] = data.pop("rollout_log_probs")
             tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data)
-            return
+            return batch
 
         # 1. compute log probs
         batch.extra_info.update(
@@ -1773,6 +1867,11 @@ class PPOTrainer:
         self.next_step_profile = False
 
         last_val_metrics = None
+        dynamic_sampling_enabled = self._dynamic_sampling_enabled()
+        pending_batch: KVBatchMeta | None = None
+        pending_prompt_count = 0
+        num_gen_batches = 0
+        dynamic_stats: dict[str, int] = defaultdict(int)
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 is_last_step = self.global_steps >= self.total_training_steps
@@ -1781,13 +1880,67 @@ class PPOTrainer:
                 # 1. perform rollout and actor/critic training
                 self._start_profiling()
                 with marked_timer("step", timing_raw):
-                    batch = self.step(batch_dict, metrics, timing_raw)
+                    candidate = self._generate_candidate_batch(batch_dict, metrics, timing_raw)
+                    if dynamic_sampling_enabled:
+                        num_gen_batches += 1
+                        if len(candidate.keys) == 0:
+                            dynamic_stats["empty_candidate_batches"] += 1
+                            self._check_dynamic_sampling_limit(num_gen_batches, pending_batch)
+                            self._stop_profiling()
+                            continue
+
+                        remaining_prompts = int(self.config.data.train_batch_size) - pending_prompt_count
+                        selected, selection = self._filter_dynamic_candidate(
+                            candidate,
+                            max_prompt_groups=remaining_prompts,
+                        )
+                        selected_prompt_count = min(len(selection.qualified_prompt_uids), remaining_prompts)
+                        pending_prompt_count += selected_prompt_count
+                        dynamic_stats["candidate_prompts"] += len(
+                            group_multi_trajectory_keys(candidate.keys).prompt_order
+                        )
+                        dynamic_stats["accepted_prompts"] += selected_prompt_count
+                        dynamic_stats["rejected_insufficient"] += selection.rejected_insufficient
+                        dynamic_stats["rejected_constant"] += selection.rejected_constant
+                        dynamic_stats["overflow_prompts"] += (
+                            len(selection.qualified_prompt_uids) - selected_prompt_count
+                        )
+
+                        if len(selected.keys) > 0:
+                            if pending_batch is None:
+                                pending_batch = selected
+                            else:
+                                pending_batch.keys.extend(selected.keys)
+                                pending_batch.tags.extend(selected.tags)
+
+                        if pending_prompt_count < int(self.config.data.train_batch_size):
+                            self._check_dynamic_sampling_limit(num_gen_batches, pending_batch)
+                            self._stop_profiling()
+                            continue
+
+                        assert pending_batch is not None
+                        batch = pending_batch
+                        metrics.update(
+                            {
+                                "dapo/num_gen_batches": float(num_gen_batches),
+                                **{f"dapo/{key}": float(value) for key, value in dynamic_stats.items()},
+                            }
+                        )
+                        pending_batch = None
+                        pending_prompt_count = 0
+                        num_gen_batches = 0
+                        dynamic_stats = defaultdict(int)
+                    else:
+                        batch = candidate
+
                     if len(batch.keys) == 0:
                         self._stop_profiling()
                         self.logger.log(data=metrics, step=self.global_steps)
                         progress_bar.update(1)
                         self.global_steps += 1
                         continue
+
+                    batch = self._optimize_batch(batch, metrics=metrics, timing_raw=timing_raw)
 
                     # 2. save checkpoint
                     if self.config.trainer.save_freq > 0 and (
@@ -1832,12 +1985,23 @@ class PPOTrainer:
                     progress_bar.close()
                     return
 
+        if pending_batch is not None:
+            tq.kv_clear(keys=pending_batch.keys, partition_id=pending_batch.partition_id)
+            self.replay_buffer.remove(pending_batch.partition_id, pending_batch.keys)
+
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
 
     def step(self, batch_dict: dict, metrics: dict, timing_raw: dict) -> KVBatchMeta:
-        # 1. put batch to agent loop manager
+        batch = self._generate_candidate_batch(batch_dict, metrics=metrics, timing_raw=timing_raw)
+        if len(batch.keys) == 0:
+            return batch
+        return self._optimize_batch(batch, metrics=metrics, timing_raw=timing_raw)
+
+    def _generate_candidate_batch(self, batch_dict: dict, metrics: dict, timing_raw: dict) -> KVBatchMeta:
+        """Generate and collect one candidate prompt batch without updating the policy."""
         batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
+        candidate_prompt_uids = [str(uid) for uid in batch_dict["uid"]]
         if self.config.algorithm.adv_estimator == core_algos.AdvantageEstimator.REMAX:
             rollout_n = self.config.actor_rollout_ref.rollout.n
             sampled_batch_dict = batch_dict.copy()
@@ -1857,8 +2021,17 @@ class PPOTrainer:
 
         # 2. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
-            batch = self.replay_buffer.sample(partition_id="train", global_steps=self.global_steps)
+            batch = self.replay_buffer.sample(
+                partition_id="train",
+                global_steps=self.global_steps,
+                prompt_uids=set(candidate_prompt_uids) if self._dynamic_sampling_enabled() else None,
+            )
+        if self._dynamic_sampling_enabled():
+            self.replay_buffer.remove("train", candidate_prompt_uids)
+            tq.kv_clear(keys=candidate_prompt_uids, partition_id="train")
         if len(batch.keys) == 0:
+            if self._dynamic_sampling_enabled():
+                return batch
             count = int(getattr(self, "_consecutive_empty_reward_batches", 0)) + 1
             self._consecutive_empty_reward_batches = count
             metrics["training/skipped_empty_reward_batch"] = 1.0
@@ -1868,6 +2041,61 @@ class PPOTrainer:
             return batch
         self._consecutive_empty_reward_batches = 0
         batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+        return batch
+
+    def _dynamic_sampling_enabled(self) -> bool:
+        filter_groups = self.config.algorithm.get("filter_groups", None)
+        enabled = bool(filter_groups is not None and filter_groups.enable)
+        if enabled and filter_groups.metric != "final_recall":
+            raise ValueError("Synchronous multi-trajectory filtering only supports metric=final_recall")
+        return enabled
+
+    def _check_dynamic_sampling_limit(self, num_gen_batches: int, pending_batch: KVBatchMeta | None) -> None:
+        max_num_gen_batches = int(self.config.algorithm.filter_groups.max_num_gen_batches)
+        if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
+            return
+        if pending_batch is not None:
+            tq.kv_clear(keys=pending_batch.keys, partition_id=pending_batch.partition_id)
+            self.replay_buffer.remove(pending_batch.partition_id, pending_batch.keys)
+        raise ValueError(
+            f"Generated {num_gen_batches} candidate batches without collecting "
+            f"{self.config.data.train_batch_size} qualified prompt groups."
+        )
+
+    def _filter_dynamic_candidate(
+        self, candidate: KVBatchMeta, *, max_prompt_groups: int
+    ) -> tuple[KVBatchMeta, DynamicSamplingSelection]:
+        """Filter one rewarded candidate batch and keep whole multi-row rollout sessions."""
+        data = tq.kv_batch_get(
+            keys=candidate.keys,
+            partition_id=candidate.partition_id,
+            select_fields=["extra_fields"],
+        )
+        selection = select_dynamic_sampling_rows(candidate.keys, data["extra_fields"].tolist())
+        selected_uids = set(selection.qualified_prompt_uids[:max_prompt_groups])
+        kept_indices = [
+            row_index
+            for row_index in selection.kept_row_indices
+            if candidate.keys[row_index].rsplit("_", 2)[0] in selected_uids
+        ]
+        kept_index_set = set(kept_indices)
+        dropped_keys = [key for row_index, key in enumerate(candidate.keys) if row_index not in kept_index_set]
+
+        self.replay_buffer.remove(candidate.partition_id, candidate.keys)
+        if dropped_keys:
+            tq.kv_clear(keys=dropped_keys, partition_id=candidate.partition_id)
+
+        selected = KVBatchMeta(
+            keys=[candidate.keys[index] for index in kept_indices],
+            tags=[candidate.tags[index] for index in kept_indices],
+            partition_id=candidate.partition_id,
+            fields=candidate.fields,
+            extra_info=dict(candidate.extra_info or {}),
+        )
+        return selected, selection
+
+    def _optimize_batch(self, batch: KVBatchMeta, metrics: dict, timing_raw: dict) -> KVBatchMeta:
+        """Run the unchanged PPO/GRPO optimization path for one selected training batch."""
         self.checkpoint_manager.sleep_replicas()
 
         # 3. [OPTIONAL] compute reward score with colocated reward model
