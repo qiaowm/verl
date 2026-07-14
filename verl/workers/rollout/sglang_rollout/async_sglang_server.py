@@ -222,9 +222,7 @@ class SGLangHttpServer:
         self._pd_bootstrap_host = bootstrap_host
 
     def _prepend_cu12_lib_to_ld_library_path(self) -> None:
-        """Ray runtime_env.pip installs cu12 into a transient venv, not the usual
-        site-packages. NIXL's UCX plugin dlopens libcudart.so.12 from
-        LD_LIBRARY_PATH; wrong path ⇒ scheduler subprocess dies with SIGABRT."""
+        """Make SGLang subprocesses prefer the CUDA runtime bundled with torch."""
         try:
             import nvidia.cuda_runtime as cu12_mod
         except ImportError as e:
@@ -236,13 +234,28 @@ class SGLangHttpServer:
         cu12_lib = str(Path(cu12_mod.__file__).parent / "lib")
         if not os.path.isdir(cu12_lib):
             return
+
+        torch_lib = str(Path(torch.__file__).parent / "lib")
+        prefix_paths = [path for path in (cu12_lib, torch_lib) if os.path.isdir(path)]
+
         existing = os.environ.get("LD_LIBRARY_PATH", "")
-        if cu12_lib in existing.split(":"):
-            return
-        os.environ["LD_LIBRARY_PATH"] = f"{cu12_lib}:{existing}" if existing else cu12_lib
-        logger.info(f"Prepended {cu12_lib} to LD_LIBRARY_PATH for NIXL/UCX dlopen.")
+        existing_paths = [path for path in existing.split(":") if path]
+        new_paths = prefix_paths + [path for path in existing_paths if path not in prefix_paths]
+        os.environ["LD_LIBRARY_PATH"] = ":".join(new_paths)
+
+        libcudart = str(Path(cu12_lib) / "libcudart.so.12")
+        if os.path.exists(libcudart):
+            existing_preload = os.environ.get("LD_PRELOAD", "")
+            preload_paths = [path for path in existing_preload.split(":") if path]
+            if libcudart not in preload_paths:
+                os.environ["LD_PRELOAD"] = ":".join([libcudart] + preload_paths)
+
+        logger.info(
+            f"Prepared CUDA runtime env for SGLang subprocesses: LD_LIBRARY_PATH starts with {prefix_paths}"
+        )
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
+        self._prepend_cu12_lib_to_ld_library_path()
         if self._disaggregation_role != "null":
             self._prepend_cu12_lib_to_ld_library_path()
 
